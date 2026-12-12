@@ -98,7 +98,7 @@ function setUserSession(res, userId) {
   return {"Set-Cookie":`46p_user=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secureCookie()}`};
 }
 function userDto(row) {
-  return {id:row.id, username:row.username, diamonds:Number(row.diamonds), energy:Number(row.energy)};
+  return {id:row.id, username:row.username};
 }
 function hitRateLimit(ip) {
   const now = Date.now();
@@ -119,7 +119,10 @@ function getSupabaseConfig() {
 async function supabase(table, query = "", options = {}) {
   const base = getSupabaseConfig();
   if (!base) throw new Error("database_not_configured");
-  const url = `${base.origin}/rest/v1/${encodeURIComponent(table)}${query ? `?${query}` : ""}`;
+  const tablePath = String(table).startsWith("rpc/")
+    ? `rpc/${encodeURIComponent(String(table).slice(4))}`
+    : encodeURIComponent(table);
+  const url = `${base.origin}/rest/v1/${tablePath}${query ? `?${query}` : ""}`;
   let response;
   try {
     response = await fetch(url, {
@@ -153,6 +156,75 @@ function expectedSameOrigin(req) {
   try { return new URL(origin).host === req.headers.host; } catch { return false; }
 }
 function secureCookie() { return IS_PRODUCTION ? "; Secure" : ""; }
+
+function safeMediaUrl(value, {image=false, optional=false}={}) {
+  const text = String(value || "").trim();
+  if (!text && optional) return null;
+  if (image && /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(text) && text.length <= 2_500_000) return text;
+  try {
+    const parsed = new URL(text);
+    if (!["https:","http:"].includes(parsed.protocol) || text.length > 2000) return undefined;
+    return parsed.href;
+  } catch { return undefined; }
+}
+function mediaSlug(title) {
+  return String(title || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 100) || `publication-${crypto.randomBytes(4).toString("hex")}`;
+}
+function normalizeMediaPublication(data, partial=false) {
+  const title = String(data.title || "").trim();
+  const description = String(data.description || "").trim();
+  const body = String(data.body || "").trim();
+  const sourceName = String(data.source_name || "").trim();
+  const category = String(data.category || "Actualité").trim();
+  const contentType = ["article","media","video","communique","photo"].includes(data.content_type) ? data.content_type : "article";
+  const authorName = String(data.author_name || "La rédaction").trim();
+  const slug = mediaSlug(data.slug || title);
+  const image = safeMediaUrl(data.image_url, {image:true, optional:true});
+  const video = safeMediaUrl(data.video_url, {optional:true});
+  const source = safeMediaUrl(data.source_url);
+  const publishedAt = data.published_at ? new Date(data.published_at) : new Date();
+  const status = data.status === "draft" ? "draft" : "published";
+  if ((!partial || data.title !== undefined) && (title.length < 3 || title.length > 180)) return {error:"invalid_title"};
+  if (description.length > 1000 || body.length > 50000 || sourceName.length > 120 || authorName.length > 120 || category.length < 2 || category.length > 80) return {error:"invalid_publication"};
+  if (image === undefined || video === undefined || source === undefined) return {error:"invalid_media_url"};
+  if ((!partial || data.source_url !== undefined) && (!source || !sourceName)) return {error:"source_required"};
+  if (!Number.isFinite(publishedAt.getTime())) return {error:"invalid_date"};
+  const value = {};
+  if (!partial || data.title !== undefined) value.title = title;
+  if (!partial || data.slug !== undefined || data.title !== undefined) value.slug = slug;
+  if (!partial || data.description !== undefined) value.description = description;
+  if (!partial || data.body !== undefined) value.body = body;
+  if (!partial || data.content_type !== undefined) value.content_type = contentType;
+  if (!partial || data.author_name !== undefined) value.author_name = authorName;
+  if (!partial || data.image_url !== undefined) value.image_url = image;
+  if (!partial || data.video_url !== undefined) value.video_url = video;
+  if (!partial || data.source_name !== undefined) value.source_name = sourceName;
+  if (!partial || data.source_url !== undefined) value.source_url = source;
+  if (!partial || data.category !== undefined) value.category = category;
+  value.status = status;
+  if (status === "published") value.published_at = publishedAt.toISOString();
+  return {value};
+}
+function normalizeMediaPartner(data) {
+  const name = String(data.name || "").trim(), description = String(data.description || "").trim();
+  const logo = safeMediaUrl(data.logo_url, {image:true, optional:true}), site = safeMediaUrl(data.site_url);
+  if (name.length < 2 || name.length > 120 || description.length > 1000 || logo === undefined || site === undefined || !site) return {error:"invalid_partner"};
+  return {value:{name,logo_url:logo,site_url:site,description}};
+}
+async function storeMediaImage(value) {
+  if (!String(value || "").startsWith("data:image/")) return value || null;
+  const match = String(value).match(/^data:(image\/(?:webp|png|jpeg));base64,([a-z0-9+/=]+)$/i);
+  if (!match || value.length > 2_500_000) throw new Error("invalid_image");
+  const base = getSupabaseConfig();
+  const ext = match[1] === "image/webp" ? "webp" : match[1] === "image/png" ? "png" : "jpg";
+  const key = `${crypto.randomUUID()}.${ext}`;
+  const headers = {apikey:SUPABASE_KEY,"Content-Type":match[1],"Cache-Control":"public, max-age=31536000","x-upsert":"false"};
+  if (LEGACY_SERVICE_ROLE_KEY && !SUPABASE_SECRET_KEY) headers.Authorization=`Bearer ${LEGACY_SERVICE_ROLE_KEY}`;
+  const response = await fetch(`${base.origin}/storage/v1/object/46information-media/${key}`,{method:"POST",headers,body:Buffer.from(match[2],"base64")});
+  if (!response.ok) throw new Error("image_upload_failed");
+  return `${base.origin}/storage/v1/object/public/46information-media/${key}`;
+}
 
 const server = http.createServer(async (req, res) => {
   const hostForUrl = req.headers.host || `${HOST}:${PORT}`;
@@ -193,7 +265,7 @@ const server = http.createServer(async (req, res) => {
       const rows = await supabase("users", "select=id,username,diamonds,energy,status", {
         method:"POST",
         prefer:"return=representation",
-        body:{username, recovery_code_hash:recoveryCodeHash, diamonds:100, energy:0, status:"active"}
+        body:{username, recovery_code_hash:recoveryCodeHash, diamonds:0, energy:0, status:"active"}
       });
       const row = Array.isArray(rows) ? rows[0] : null;
       if (!row) return json(res, 503, {error:"account_creation_failed"});
@@ -217,7 +289,7 @@ const server = http.createServer(async (req, res) => {
       const username = String(data.username || "").normalize("NFKC").trim();
       const personalCode = String(data.personalCode || "");
       if (!username || !personalCode || personalCode.length > 128) return json(res, 401, {error:"invalid_credentials"});
-      const query = new URLSearchParams({select:"id,username,diamonds,energy,status,recovery_code_hash", username_normalized:`eq.${username.toLowerCase()}`, limit:"1"}).toString();
+      const query = new URLSearchParams({select:"id,username,status,recovery_code_hash", username_normalized:`eq.${username.toLowerCase()}`, limit:"1"}).toString();
       const rows = await supabase("users", query);
       const row = Array.isArray(rows) ? rows[0] : null;
       if (!row || row.status !== "active" || !(await verifyPersonalCode(personalCode, row.recovery_code_hash))) return json(res, 401, {error:"invalid_credentials"});
@@ -231,7 +303,7 @@ const server = http.createServer(async (req, res) => {
     const session = currentUserSession(req);
     if (!session) return json(res, 200, {authenticated:false});
     try {
-      const query = new URLSearchParams({select:"id,username,diamonds,energy,status", id:`eq.${session.userId}`, limit:"1"}).toString();
+      const query = new URLSearchParams({select:"id,username,status", id:`eq.${session.userId}`, limit:"1"}).toString();
       const rows = await supabase("users", query);
       const row = Array.isArray(rows) ? rows[0] : null;
       if (!row || row.status !== "active") return json(res, 200, {authenticated:false});
@@ -266,19 +338,202 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === "/api/admin/session" && req.method === "GET") return json(res, 200, {authenticated:isAdmin(req)});
 
+  // Public media pages expose published summaries and their original sources only.
+  if ((url.pathname === "/api/media" || url.pathname === "/api/actualites") && req.method === "GET") {
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const isNews = url.pathname === "/api/actualites";
+      const kindFilter = isNews ? "&content_type=eq.article" : "&content_type=neq.article";
+      const rows = await supabase("media_publications", `select=id,title,slug,content_type,description,image_url,video_url,author_name,source_name,source_url,category,published_at,created_at&status=eq.published${kindFilter}&order=published_at.desc&limit=100`);
+      return json(res, 200, rows);
+    } catch { return json(res, 503, {error:"media_unavailable"}); }
+  }
+  if (url.pathname === "/api/media/partners" && req.method === "GET") {
+    try { return json(res, 200, await supabase("media_partners", "select=id,name,logo_url,site_url,description&order=name.asc&limit=200")); }
+    catch { return json(res, 503, {error:"media_unavailable"}); }
+  }
+  const publicMediaMatch = url.pathname.match(/^\/api\/(?:media|actualites)\/([a-z0-9]+(?:-[a-z0-9]+)*)$/);
+  if (publicMediaMatch && req.method === "GET") {
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const rows = await supabase("media_publications", `select=id,title,slug,content_type,description,body,image_url,video_url,author_name,source_name,source_url,category,published_at,created_at&slug=eq.${publicMediaMatch[1]}&status=eq.published&limit=1`);
+      if (!Array.isArray(rows) || !rows[0]) return json(res, 404, {error:"publication_not_found"});
+      return json(res, 200, rows[0]);
+    } catch { return json(res, 503, {error:"media_unavailable"}); }
+  }
+  if (url.pathname === "/api/admin/media" && req.method === "GET") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const [publications, partners] = await Promise.all([
+        supabase("media_publications", "select=*&order=created_at.desc&limit=500"),
+        supabase("media_partners", "select=*&order=name.asc&limit=500")
+      ]);
+      return json(res, 200, {publications, partners});
+    } catch { return json(res, 503, {error:"media_unavailable"}); }
+  }
+  if (url.pathname === "/api/admin/media" && req.method === "POST") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const data = JSON.parse(await requestBody(req, 3 * 1024 * 1024));
+      const item = normalizeMediaPublication(data);
+      if (item.error) return json(res, 400, {error:item.error});
+      item.value.image_url = await storeMediaImage(item.value.image_url);
+      const rows = await supabase("media_publications", "select=*", {method:"POST",prefer:"return=representation",body:item.value});
+      return json(res, 201, Array.isArray(rows) ? rows[0] : {});
+    } catch { return json(res, 503, {error:"media_save_failed"}); }
+  }
+  const adminMediaMatch = url.pathname.match(/^\/api\/admin\/media\/([0-9a-f-]+)$/i);
+  if (adminMediaMatch && req.method === "PATCH") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const data = JSON.parse(await requestBody(req, 3 * 1024 * 1024));
+      const item = normalizeMediaPublication(data, true);
+      if (item.error) return json(res, 400, {error:item.error});
+      if (item.value.image_url !== undefined) item.value.image_url = await storeMediaImage(item.value.image_url);
+      const rows = await supabase("media_publications", `id=eq.${adminMediaMatch[1]}`, {method:"PATCH",prefer:"return=representation",body:item.value});
+      if (!Array.isArray(rows) || !rows[0]) return json(res, 404, {error:"publication_not_found"});
+      return json(res, 200, rows[0]);
+    } catch { return json(res, 503, {error:"media_save_failed"}); }
+  }
+  if (adminMediaMatch && req.method === "DELETE") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      await supabase("media_publications", `id=eq.${adminMediaMatch[1]}`, {method:"PATCH",prefer:"return=minimal",body:{status:"archived"}});
+      return json(res, 200, {ok:true});
+    } catch { return json(res, 503, {error:"media_delete_failed"}); }
+  }
+  if (url.pathname === "/api/admin/media/partners" && req.method === "POST") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    try {
+      const data = JSON.parse(await requestBody(req, 2048));
+      const value = normalizeMediaPartner(data);
+      if (value.error) return json(res, 400, {error:value.error});
+      const rows = await supabase("media_partners", "select=*", {method:"POST",prefer:"return=representation",body:value.value});
+      return json(res, 201, Array.isArray(rows) ? rows[0] : {});
+    } catch { return json(res, 503, {error:"partner_save_failed"}); }
+  }
+  const partnerMatch = url.pathname.match(/^\/api\/admin\/media\/partners\/([0-9a-f-]+)$/i);
+  if (partnerMatch && req.method === "PATCH") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    try {
+      const data = JSON.parse(await requestBody(req, 2048));
+      const value = normalizeMediaPartner(data);
+      if (value.error) return json(res, 400, {error:value.error});
+      const rows = await supabase("media_partners", `id=eq.${partnerMatch[1]}`, {method:"PATCH",prefer:"return=representation",body:value.value});
+      if (!Array.isArray(rows) || !rows[0]) return json(res, 404, {error:"partner_not_found"});
+      return json(res, 200, rows[0]);
+    } catch { return json(res, 503, {error:"partner_save_failed"}); }
+  }
+  if (partnerMatch && req.method === "DELETE") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    try {
+      await supabase("media_partners", `id=eq.${partnerMatch[1]}`, {method:"DELETE",prefer:"return=minimal"});
+      return json(res, 200, {ok:true});
+    } catch { return json(res, 503, {error:"partner_delete_failed"}); }
+  }
+
   // Read endpoints use only the server-side secret key. Browser code never sees it.
   if (url.pathname === "/api/predictions" && req.method === "GET") {
     if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
     try {
-      const rows = await supabase("predictions", "select=id,title,description,category,image_url,source_url,yes_label,no_label,closes_at,min_diamonds,energy_per_diamond,status,outcome,created_at,resolved_at&order=created_at.desc");
+      const rows = await supabase("predictions", "select=id,title,description,category,image_url,source_url,yes_label,no_label,closes_at,min_diamonds,energy_per_diamond,status,outcome,created_at,resolved_at,votes(id,user_id,choice,diamonds,created_at,users(username)),comments(id,user_id,body,created_at,status,users(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
       return json(res, 200, rows);
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
+
+  const voteMatch = url.pathname.match(/^\/api\/predictions\/([0-9a-f-]+)\/votes$/i);
+  if (voteMatch && req.method === "POST") {
+    const session = currentUserSession(req);
+    if (!session) return json(res, 401, {error:"login_required"});
+    const predictionId = voteMatch[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predictionId)) return json(res, 400, {error:"invalid_prediction_id"});
+    try {
+      const data = JSON.parse(await requestBody(req, 2048));
+      const choice = String(data.choice || "").toLowerCase();
+      if (!["yes","no"].includes(choice)) return json(res, 400, {error:"invalid_vote"});
+      const result = await supabase("rpc/cast_prediction_vote", "", {method:"POST", body:{p_prediction_id:predictionId,p_user_id:session.userId,p_choice:choice,p_diamonds:0}});
+      if (result?.error) {
+        const status = ({prediction_not_found:404,prediction_closed:409,already_voted:409,user_unavailable:401})[result.error] || 400;
+        return json(res, status, {error:result.error});
+      }
+      return json(res, 201, {ok:true,vote:result.vote});
+    } catch (error) {
+      console.error("Vote save failed:", error.code || error.status || error.name || "unknown_error");
+      return json(res, 503, {error:"vote_save_failed"});
+    }
+  }
+
+  const commentMatch = url.pathname.match(/^\/api\/predictions\/([0-9a-f-]+)\/comments$/i);
+  if (commentMatch && req.method === "POST") {
+    const session = currentUserSession(req);
+    if (!session) return json(res, 401, {error:"login_required"});
+    const predictionId = commentMatch[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predictionId)) return json(res, 400, {error:"invalid_prediction_id"});
+    try {
+      const data = JSON.parse(await requestBody(req, 2048));
+      const body = String(data.body || "").trim();
+      if (!body || body.length > 500) return json(res, 400, {error:"invalid_comment"});
+      const rows = await supabase("comments", "select=id,prediction_id,user_id,body,created_at,users(username)", {method:"POST",prefer:"return=representation",body:{prediction_id:predictionId,user_id:session.userId,body,status:"visible"}});
+      if (!Array.isArray(rows) || !rows[0]) return json(res, 503, {error:"comment_save_failed"});
+      return json(res, 201, rows[0]);
+    } catch (error) {
+      console.error("Comment save failed:", error.code || error.status || error.name || "unknown_error");
+      return json(res, 503, {error:"comment_save_failed"});
+    }
+  }
+
+  const predictionLikeMatch = url.pathname.match(/^\/api\/predictions\/([0-9a-f-]+)\/like$/i);
+  if (predictionLikeMatch && req.method === "POST") {
+    const session = currentUserSession(req);
+    if (!session) return json(res, 401, {error:"login_required"});
+    const predictionId = predictionLikeMatch[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predictionId)) return json(res, 400, {error:"invalid_prediction_id"});
+    try {
+      const query = `prediction_id=eq.${predictionId}&user_id=eq.${session.userId}`;
+      const existing = await supabase("prediction_likes", `select=user_id&${query}&limit=1`);
+      if (Array.isArray(existing) && existing.length) {
+        await supabase("prediction_likes", query, {method:"DELETE",prefer:"return=minimal"});
+        return json(res, 200, {liked:false});
+      }
+      await supabase("prediction_likes", "", {method:"POST",prefer:"return=minimal",body:{prediction_id:predictionId,user_id:session.userId}});
+      return json(res, 200, {liked:true});
+    } catch (error) {
+      console.error("Prediction like failed:", error.code || error.status || error.name || "unknown_error");
+      return json(res, 503, {error:"like_save_failed"});
+    }
+  }
+
+  const commentLikeMatch = url.pathname.match(/^\/api\/comments\/([0-9a-f-]+)\/like$/i);
+  if (commentLikeMatch && req.method === "POST") {
+    const session = currentUserSession(req);
+    if (!session) return json(res, 401, {error:"login_required"});
+    const commentId = commentLikeMatch[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(commentId)) return json(res, 400, {error:"invalid_comment_id"});
+    try {
+      const query = `comment_id=eq.${commentId}&user_id=eq.${session.userId}`;
+      const existing = await supabase("comment_likes", `select=user_id&${query}&limit=1`);
+      if (Array.isArray(existing) && existing.length) {
+        await supabase("comment_likes", query, {method:"DELETE",prefer:"return=minimal"});
+        return json(res, 200, {liked:false});
+      }
+      await supabase("comment_likes", "", {method:"POST",prefer:"return=minimal",body:{comment_id:commentId,user_id:session.userId}});
+      return json(res, 200, {liked:true});
+    } catch (error) {
+      console.error("Comment like failed:", error.code || error.status || error.name || "unknown_error");
+      return json(res, 503, {error:"like_save_failed"});
+    }
+  }
+
   if (url.pathname === "/api/admin/predictions" && req.method === "GET") {
     if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
     if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
     try {
-      const rows = await supabase("predictions", "select=*,votes(id,user_id,choice,diamonds,created_at,users(username))&order=created_at.desc");
+      const rows = await supabase("predictions", "select=*,votes(id,user_id,choice,diamonds,created_at,users(username)),comments(id,user_id,body,created_at,status,users(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
       return json(res, 200, rows);
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
@@ -289,16 +544,41 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = JSON.parse(await requestBody(req, 3 * 1024 * 1024));
       const title = String(data.title || "").trim();
-      const deadline = new Date(data.closes_at);
-      if (title.length < 3 || title.length > 240 || !Number.isFinite(deadline.getTime()) || deadline <= new Date()) return json(res, 400, {error:"invalid_prediction"});
+      if (title.length < 3 || title.length > 240) return json(res, 400, {error:"invalid_prediction"});
       const rows = await supabase("predictions", "select=*", {method:"POST", prefer:"return=representation", body:{
         title, description:String(data.description || "").slice(0,5000), category:String(data.category || "Autre").slice(0,80),
         image_url:String(data.image_url || "").slice(0, 2_800_000) || null, source_url:String(data.source_url || "").slice(0,2000) || null,
         yes_label:String(data.yes_label || "Oui").slice(0,120), no_label:String(data.no_label || "Non").slice(0,120),
-        closes_at:deadline.toISOString(), min_diamonds:Math.max(1, Math.floor(Number(data.min_diamonds)||1)), energy_per_diamond:Math.max(0, Number(data.energy_per_diamond)||0), status:"open"
+        closes_at:null, min_diamonds:1, energy_per_diamond:0, status:"open"
       }});
       return json(res, 201, Array.isArray(rows) ? rows[0] : {});
     } catch { return json(res, 503, {error:"database_unavailable"}); }
+  }
+  if (url.pathname.startsWith("/api/admin/predictions/") && req.method === "PATCH") {
+    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
+    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
+    const predictionId = url.pathname.slice("/api/admin/predictions/".length);
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(predictionId)) return json(res, 400, {error:"invalid_prediction_id"});
+    try {
+      const data = JSON.parse(await requestBody(req, 4096));
+      const body = {};
+      if (Object.hasOwn(data,"status")) {
+        const status = data.status === "resolved" ? "resolved" : data.status === "cancelled" ? "cancelled" : "open";
+        const outcome = status === "resolved" && ["yes","no"].includes(data.outcome) ? data.outcome : null;
+        if (status === "resolved" && !outcome) return json(res, 400, {error:"invalid_outcome"});
+        Object.assign(body,{status,outcome,resolved_at:status === "open" ? null : new Date().toISOString()});
+      }
+      if (data.title !== undefined) {
+        const title=String(data.title||"").trim(), description=String(data.description||"").slice(0,5000), category=String(data.category||"Autre").slice(0,80), source=safeMediaUrl(data.source_url,{optional:true}), image=safeMediaUrl(data.image_url,{image:true,optional:true});
+        if(title.length<3||title.length>240||source===undefined||image===undefined) return json(res,400,{error:"invalid_prediction"});
+        Object.assign(body,{title,description,category,source_url:source,image_url:image});
+        if(image?.startsWith("data:image/")) body.image_url=await storeMediaImage(image);
+      }
+      if(!Object.keys(body).length) return json(res,400,{error:"empty_update"});
+      const rows = await supabase("predictions", `id=eq.${predictionId}`, {method:"PATCH",prefer:"return=representation",body});
+      if (!Array.isArray(rows) || !rows[0]) return json(res, 404, {error:"prediction_not_found"});
+      return json(res, 200, rows[0]);
+    } catch { return json(res, 503, {error:"prediction_update_failed"}); }
   }
   if (url.pathname.startsWith("/api/admin/predictions/") && req.method === "DELETE") {
     if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
@@ -360,12 +640,7 @@ const server = http.createServer(async (req, res) => {
     if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
     if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
     try {
-      // JD was the explicitly identified trial account; mark it inactive once so it cannot log in or appear in admin lists.
-      const trialRows = await supabase("users", "select=id&username_normalized=eq.jd&status=eq.active&limit=1");
-      if (Array.isArray(trialRows) && trialRows[0]) {
-        await supabase("users", `id=eq.${trialRows[0].id}&status=eq.active`, {method:"PATCH",prefer:"return=minimal",body:{status:"deleted"}});
-      }
-      const rows = await supabase("users", "select=id,username,diamonds,energy,status,created_at&status=neq.deleted&order=created_at.desc");
+      const rows = await supabase("users", "select=id,username,status,created_at&status=neq.deleted&order=created_at.desc");
       return json(res, 200, Array.isArray(rows) ? rows : []);
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
@@ -391,39 +666,20 @@ const server = http.createServer(async (req, res) => {
     const userId = decodeURIComponent(url.pathname.slice("/api/admin/users/".length));
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) return json(res, 400, {error:"invalid_user_id"});
     try {
-      const rows = await supabase("users", `id=eq.${userId}&status=eq.active`, {method:"PATCH",prefer:"return=representation",body:{status:"deleted"}});
+      const rows = await supabase("users", `id=eq.${userId}&status=eq.active`, {method:"PATCH",prefer:"return=representation",body:{status:"suspended"}});
       if (!Array.isArray(rows) || !rows.length) return json(res, 404, {error:"user_not_found"});
       return json(res, 200, {ok:true});
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
-  if (url.pathname === "/api/admin/users/balance" && req.method === "POST") {
-    if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
-    if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
-    try {
-      const data = JSON.parse(await requestBody(req, 4096));
-      const userId = String(data.userId || ""), currency = String(data.currency || ""), amount = Math.trunc(Number(data.amount)), reason = String(data.reason || "").trim();
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId) || !["diamonds","energy"].includes(currency) || !Number.isSafeInteger(amount) || amount === 0 || Math.abs(amount) > 1000000 || !reason || reason.length > 240) return json(res, 400, {error:"invalid_adjustment"});
-      // Read the selected account, then apply the change and keep a ledger entry.
-      const accounts = await supabase("users", `select=id,username,diamonds,energy,status&id=eq.${userId}&status=eq.active&limit=1`);
-      const account = Array.isArray(accounts) ? accounts[0] : null;
-      if (!account) return json(res, 404, {error:"user_not_found"});
-      const next = Number(account[currency]) + amount;
-      if (!Number.isSafeInteger(next) || next < 0 || next > 2147483647) return json(res, 400, {error:"invalid_balance"});
-      const updated = await supabase("users", `id=eq.${userId}&${currency}=eq.${account[currency]}`, {method:"PATCH",prefer:"return=representation",body:{[currency]:next}});
-      if (!Array.isArray(updated) || !updated.length) return json(res, 409, {error:"balance_changed"});
-      await supabase("wallet_transactions", "", {method:"POST",prefer:"return=minimal",body:{user_id:userId,currency,amount,reason:"admin_adjustment"}});
-      await supabase("admin_audit_log", "", {method:"POST",prefer:"return=minimal",body:{action:"balance_adjustment",target_type:"user",target_id:userId,details:{currency,amount,reason}}});
-      return json(res, 200, {ok:true,user:updated[0]});
-    } catch { return json(res, 503, {error:"adjustment_failed"}); }
-  }
-
   if (req.method !== "GET" && req.method !== "HEAD") return respond(res, 405, "Method not allowed");
   let pathname;
   try { pathname = decodeURIComponent(url.pathname); } catch { return respond(res, 400, "Bad request"); }
+  const permalinkMatch = pathname.match(/^\/(actualites|medias)\/([a-z0-9]+(?:-[a-z0-9]+)*)$/);
   if (pathname === "/") pathname = "/index.html";
+  if (permalinkMatch) pathname = "/article.html";
   const basename = path.basename(pathname);
   if (basename.startsWith(".") || basename === "server.js" || basename === "start-46prediction.bat" || basename === ".env.example") return respond(res, 404, "Not found");
-  if (basename.startsWith("admin") && basename.endsWith(".html") && !isAdmin(req)) {
+  if (basename.startsWith("admin") && basename !== "admin-login.html" && basename.endsWith(".html") && !isAdmin(req)) {
     res.writeHead(302, {"Location":"/","Cache-Control":"no-store"});
     return res.end();
   }
@@ -431,13 +687,28 @@ const server = http.createServer(async (req, res) => {
   const relative = path.relative(ROOT, target);
   if (relative.startsWith("..") || path.isAbsolute(relative) || !fs.existsSync(target) || !fs.statSync(target).isFile()) return respond(res, 404, "Not found");
   const type = MIME[path.extname(target).toLowerCase()] || "application/octet-stream";
+  if (permalinkMatch && req.method === "GET") {
+    try {
+      const rows = await supabase("media_publications", `select=title,description,image_url,source_url,slug,content_type&slug=eq.${permalinkMatch[2]}&status=eq.published&limit=1`);
+      if (!Array.isArray(rows) || !rows[0]) return respond(res, 404, "Publication introuvable");
+      const item = rows[0];
+      const escapeHtml = value => String(value || "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;"}[c]));
+      let html = fs.readFileSync(target,"utf8");
+      html = html.replace("<title>Publication — 46 INFORMATION</title>", `<title>${escapeHtml(item.title)} — 46 INFORMATION</title>`)
+        .replace('content="Publication — 46 INFORMATION"', `content="${escapeHtml(item.title)}"`)
+        .replace('content="Consulte cette publication et sa source originale sur 46 INFORMATION."', `content="${escapeHtml(item.description)}"`)
+        .replace('content=""', `content="${escapeHtml(item.image_url)}"`)
+        .replace('<meta property="og:url" content="">', `<meta property="og:url" content="${escapeHtml(new URL(req.url, `${IS_PRODUCTION ? "https" : "http"}://${req.headers.host}`).href)}">`);
+      return respond(res,200,html,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"public, max-age=60"});
+    } catch { return respond(res,503,"Publication temporairement indisponible"); }
+  }
   res.writeHead(200, {"Content-Type":type,"Cache-Control":"no-cache","X-Content-Type-Options":"nosniff"});
   if (req.method === "HEAD") return res.end();
   fs.createReadStream(target).pipe(res);
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`46 Prediction server listening on ${HOST}:${PORT}`);
+  console.log(`46 INFORMATION server listening on ${HOST}:${PORT}`);
   console.log(`Supabase database: ${getSupabaseConfig() ? "configured" : "not yet configured"}`);
   console.log(`Admin code: ${ADMIN_CODE ? "configured" : "missing (required in production)"}`);
 });

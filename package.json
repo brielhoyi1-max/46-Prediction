@@ -1,8 +1,8 @@
 {
-  "name": "46-prediction",
+  "name": "46-information",
   "version": "1.0.0",
   "private": true,
-  "description": "Serveur web de 46 Prediction avec connexion Supabase côté serveur",
+  "description": "Plateforme 46 INFORMATION avec connexion Supabase sécurisée côté serveur avec connexion Supabase côté serveur",
   "scripts": {
     "start": "node server.js"
   },
