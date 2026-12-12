@@ -1,4 +1,4 @@
-const CACHE = "46-information-shell-v5";
+const CACHE = "46-information-shell-v6";
 const SHELL = ["/", "/index.html", "/actualites.html", "/media.html", "/predictions.html", "/prediction.html", "/article.html", "/styles.css", "/information.css", "/information.js", "/app.js", "/manifest.webmanifest"];
 self.addEventListener("install", event => event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim())));
