@@ -260,7 +260,7 @@ const server = http.createServer(async (req, res) => {
       const username = String(data.username || "").normalize("NFKC").trim();
       const personalCode = String(data.personalCode || "");
       if (!/^[\p{L}\p{N} _.-]{2,32}$/u.test(username)) return json(res, 400, {error:"invalid_username"});
-      if (personalCode.length < 12 || personalCode.length > 128 || /\s/.test(personalCode)) return json(res, 400, {error:"invalid_personal_code"});
+      if (personalCode.length !== 5 || /\s/.test(personalCode)) return json(res, 400, {error:"invalid_personal_code"});
       const recoveryCodeHash = await hashPersonalCode(personalCode);
       const rows = await supabase("users", "select=id,username,diamonds,energy,status", {
         method:"POST",
@@ -712,3 +712,4 @@ server.listen(PORT, HOST, () => {
   console.log(`Supabase database: ${getSupabaseConfig() ? "configured" : "not yet configured"}`);
   console.log(`Admin code: ${ADMIN_CODE ? "configured" : "missing (required in production)"}`);
 });
+
