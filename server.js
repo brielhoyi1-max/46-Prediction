@@ -146,6 +146,12 @@ async function supabase(table, query = "", options = {}) {
   if (!response.ok) {
     const error = new Error("database_request_failed");
     error.status = response.status;
+    try {
+      const details = JSON.parse(raw);
+      error.code = typeof details.code === "string" ? details.code : undefined;
+      error.detail = typeof details.message === "string" ? details.message : undefined;
+      error.hint = typeof details.hint === "string" ? details.hint : undefined;
+    } catch {}
     throw error;
   }
   return raw ? JSON.parse(raw) : null;
@@ -443,7 +449,10 @@ const server = http.createServer(async (req, res) => {
     try {
       const rows = await supabase("predictions", "select=id,title,description,category,image_url,source_url,yes_label,no_label,closes_at,min_diamonds,energy_per_diamond,status,outcome,created_at,resolved_at,votes(id,user_id,choice,diamonds,created_at,users(username)),comments(id,user_id,body,created_at,status,users(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
       return json(res, 200, rows);
-    } catch { return json(res, 503, {error:"database_unavailable"}); }
+    } catch (error) {
+      console.error("Prediction list load failed:", JSON.stringify({status:error.status || null,code:error.code || error.name || "unknown_error",message:error.detail || null,hint:error.hint || null}));
+      return json(res, 503, {error:"database_unavailable"});
+    }
   }
 
   const voteMatch = url.pathname.match(/^\/api\/predictions\/([0-9a-f-]+)\/votes$/i);
