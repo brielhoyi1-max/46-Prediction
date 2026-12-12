@@ -447,7 +447,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/api/predictions" && req.method === "GET") {
     if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
     try {
-      const rows = await supabase("predictions", "select=id,title,description,category,image_url,source_url,yes_label,no_label,closes_at,min_diamonds,energy_per_diamond,status,outcome,created_at,resolved_at,votes(id,user_id,choice,diamonds,created_at,users(username)),comments(id,user_id,body,created_at,status,users(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
+      const rows = await supabase("predictions", "select=id,title,description,category,image_url,source_url,yes_label,no_label,closes_at,min_diamonds,energy_per_diamond,status,outcome,created_at,resolved_at,votes(id,user_id,choice,diamonds,created_at,users!votes_user_id_fkey(username)),comments(id,user_id,body,created_at,status,users!comments_user_id_fkey(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
       return json(res, 200, rows);
     } catch (error) {
       console.error("Prediction list load failed:", JSON.stringify({status:error.status || null,code:error.code || error.name || "unknown_error",message:error.detail || null,hint:error.hint || null}));
@@ -487,7 +487,7 @@ const server = http.createServer(async (req, res) => {
       const data = JSON.parse(await requestBody(req, 2048));
       const body = String(data.body || "").trim();
       if (!body || body.length > 500) return json(res, 400, {error:"invalid_comment"});
-      const rows = await supabase("comments", "select=id,prediction_id,user_id,body,created_at,users(username)", {method:"POST",prefer:"return=representation",body:{prediction_id:predictionId,user_id:session.userId,body,status:"visible"}});
+      const rows = await supabase("comments", "select=id,prediction_id,user_id,body,created_at,users!comments_user_id_fkey(username)", {method:"POST",prefer:"return=representation",body:{prediction_id:predictionId,user_id:session.userId,body,status:"visible"}});
       if (!Array.isArray(rows) || !rows[0]) return json(res, 503, {error:"comment_save_failed"});
       return json(res, 201, rows[0]);
     } catch (error) {
@@ -542,7 +542,7 @@ const server = http.createServer(async (req, res) => {
     if (!isAdmin(req)) return json(res, 401, {error:"admin_required"});
     if (!getSupabaseConfig()) return json(res, 503, {error:"database_not_configured"});
     try {
-      const rows = await supabase("predictions", "select=*,votes(id,user_id,choice,diamonds,created_at,users(username)),comments(id,user_id,body,created_at,status,users(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
+      const rows = await supabase("predictions", "select=*,votes(id,user_id,choice,diamonds,created_at,users!votes_user_id_fkey(username)),comments(id,user_id,body,created_at,status,users!comments_user_id_fkey(username),comment_likes(user_id)),prediction_likes(user_id)&order=created_at.desc");
       return json(res, 200, rows);
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
