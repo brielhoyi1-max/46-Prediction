@@ -25,8 +25,9 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/$/, "");
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY || "";
 const LEGACY_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
 const SUPABASE_KEY = SUPABASE_SECRET_KEY || LEGACY_SERVICE_ROLE_KEY;
+const USER_SESSION_SECRET = process.env.USER_SESSION_SECRET || SUPABASE_KEY;
 const ADMIN_CODE = process.env.ADMIN_ACCESS_CODE || (IS_PRODUCTION ? "" : "46046P");
-const SESSION_TTL = 8 * 60 * 60 * 1000;
+const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const sessions = new Map();
 const userSessions = new Map();
 const attempts = new Map();
@@ -85,16 +86,31 @@ function verifyPersonalCode(code, stored) {
 }
 function currentUserSession(req) {
   const token = readCookie(req, "46p_user");
-  const session = userSessions.get(token);
-  if (!session || session.expires < Date.now()) {
-    userSessions.delete(token);
-    return null;
-  }
-  return {token, ...session};
+  if (!token || token.length > 512) return null;
+  const legacySession = userSessions.get(token);
+  if (legacySession && legacySession.expires >= Date.now()) return {token, ...legacySession};
+  const separator = token.lastIndexOf(".");
+  if (separator < 1 || !USER_SESSION_SECRET) return null;
+  const payload = token.slice(0, separator), signature = token.slice(separator + 1);
+  const expected = crypto.createHmac("sha256", USER_SESSION_SECRET).update(payload).digest("base64url");
+  if (!safeEqual(signature, expected)) return null;
+  try {
+    const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!/^[0-9a-f-]{36}$/i.test(session.userId || "") || !Number.isFinite(session.expires) || session.expires < Date.now()) return null;
+    return {token, userId:session.userId, expires:session.expires};
+  } catch { return null; }
 }
 function setUserSession(res, userId) {
-  const token = crypto.randomBytes(32).toString("hex");
-  userSessions.set(token, {userId, expires:Date.now() + SESSION_TTL});
+  const expires = Date.now() + SESSION_TTL;
+  let token;
+  if (USER_SESSION_SECRET) {
+    const payload = Buffer.from(JSON.stringify({userId,expires})).toString("base64url");
+    const signature = crypto.createHmac("sha256", USER_SESSION_SECRET).update(payload).digest("base64url");
+    token = `${payload}.${signature}`;
+  } else {
+    token = crypto.randomBytes(32).toString("hex");
+    userSessions.set(token, {userId, expires});
+  }
   return {"Set-Cookie":`46p_user=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secureCookie()}`};
 }
 function userDto(row) {
@@ -155,6 +171,11 @@ async function supabase(table, query = "", options = {}) {
     throw error;
   }
   return raw ? JSON.parse(raw) : null;
+}
+async function insertNotifications(records) {
+  for (let offset=0; offset<records.length; offset+=500) {
+    await supabase("notifications", "", {method:"POST",prefer:"return=minimal",body:records.slice(offset,offset+500)});
+  }
 }
 function expectedSameOrigin(req) {
   const origin = req.headers.origin;
@@ -560,7 +581,13 @@ const server = http.createServer(async (req, res) => {
         yes_label:String(data.yes_label || "Oui").slice(0,120), no_label:String(data.no_label || "Non").slice(0,120),
         closes_at:null, min_diamonds:1, energy_per_diamond:0, status:"open"
       }});
-      return json(res, 201, Array.isArray(rows) ? rows[0] : {});
+      const prediction = Array.isArray(rows) ? rows[0] : null;
+      if (prediction) try {
+        const people = await supabase("users", "select=id&status=eq.active&limit=10000");
+        const notices = (people||[]).map(person => ({user_id:person.id,kind:"prediction_new",title:"Nouvelle prédiction",message:`Une nouvelle prédiction est disponible : ${prediction.title}`}));
+        if (notices.length) await insertNotifications(notices);
+      } catch (error) { console.warn("New prediction notifications failed:", error.code || error.status || error.name || "unknown_error"); }
+      return json(res, 201, prediction || {});
     } catch { return json(res, 503, {error:"database_unavailable"}); }
   }
   if (url.pathname.startsWith("/api/admin/predictions/") && req.method === "PATCH") {
@@ -571,6 +598,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const data = JSON.parse(await requestBody(req, 4096));
       const body = {};
+      const previousRows = Object.hasOwn(data,"status") ? await supabase("predictions", `id=eq.${predictionId}&select=status&limit=1`) : [];
       if (Object.hasOwn(data,"status")) {
         const status = data.status === "resolved" ? "resolved" : data.status === "cancelled" ? "cancelled" : "open";
         const outcome = status === "resolved" && ["yes","no"].includes(data.outcome) ? data.outcome : null;
@@ -586,7 +614,18 @@ const server = http.createServer(async (req, res) => {
       if(!Object.keys(body).length) return json(res,400,{error:"empty_update"});
       const rows = await supabase("predictions", `id=eq.${predictionId}`, {method:"PATCH",prefer:"return=representation",body});
       if (!Array.isArray(rows) || !rows[0]) return json(res, 404, {error:"prediction_not_found"});
-      return json(res, 200, rows[0]);
+      const prediction = rows[0];
+      if (previousRows[0]?.status === "open" && ["resolved","cancelled"].includes(body.status)) try {
+        const votes = await supabase("votes", `select=user_id,choice&prediction_id=eq.${predictionId}`);
+        const notices = (votes||[]).map(vote => {
+          const won = body.status === "resolved" && vote.choice === body.outcome;
+          const title = body.status === "cancelled" ? "Prédiction annulée" : won ? "Tu as gagné !" : "Résultat publié";
+          const message = body.status === "cancelled" ? `La prédiction « ${prediction.title} » a été annulée.` : won ? `Bonne réponse sur « ${prediction.title} » ! Ton énergie a été mise à jour.` : `Le résultat de « ${prediction.title} » est ${body.outcome.toUpperCase()}.`;
+          return {user_id:vote.user_id,kind:"prediction_result",title,message};
+        });
+        if (notices.length) await insertNotifications(notices);
+      } catch (error) { console.warn("Prediction result notifications failed:", error.code || error.status || error.name || "unknown_error"); }
+      return json(res, 200, prediction);
     } catch { return json(res, 503, {error:"prediction_update_failed"}); }
   }
   if (url.pathname.startsWith("/api/admin/predictions/") && req.method === "DELETE") {
@@ -629,7 +668,7 @@ const server = http.createServer(async (req, res) => {
     const session = currentUserSession(req);
     if (!session) return json(res, 401, {error:"login_required"});
     try {
-      const notifications = await supabase("notifications", `select=id,title,message,created_at,announcement_id&user_id=eq.${session.userId}&order=created_at.desc&limit=200`);
+      const notifications = await supabase("notifications", `select=id,title,message,kind,read_at,created_at,announcement_id&user_id=eq.${session.userId}&order=created_at.desc&limit=200`);
       const ids = [...new Set((notifications||[]).map(x=>x.announcement_id).filter(Boolean))];
       const announcements = ids.length ? await supabase("announcements", `select=id,image_url,video_url&id=in.(${ids.join(",")})`) : [];
       const byId = new Map((announcements||[]).map(x=>[x.id,x]));
