@@ -742,9 +742,9 @@ const server = http.createServer(async (req, res) => {
       const item = rows[0];
       const escapeHtml = value => String(value || "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'\"':"&quot;"}[c]));
       let html = fs.readFileSync(target,"utf8");
-      html = html.replace("<title>Publication — 46 INFORMATION</title>", `<title>${escapeHtml(item.title)} — 46 INFORMATION</title>`)
-        .replace('content="Publication — 46 INFORMATION"', `content="${escapeHtml(item.title)}"`)
-        .replace('content="Consulte cette publication et sa source originale sur 46 INFORMATION."', `content="${escapeHtml(item.description)}"`)
+      html = html.replace("<title>Publication — 46 PREDICTION</title>", `<title>${escapeHtml(item.title)} — 46 PREDICTION</title>`)
+        .replace('content="Publication — 46 PREDICTION"', `content="${escapeHtml(item.title)}"`)
+        .replace('content="Consulte cette publication et sa source originale sur 46 PREDICTION."', `content="${escapeHtml(item.description)}"`)
         .replace('content=""', `content="${escapeHtml(item.image_url)}"`)
         .replace('<meta property="og:url" content="">', `<meta property="og:url" content="${escapeHtml(new URL(req.url, `${IS_PRODUCTION ? "https" : "http"}://${req.headers.host}`).href)}">`);
       return respond(res,200,html,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"public, max-age=60"});
@@ -756,7 +756,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`46 INFORMATION server listening on ${HOST}:${PORT}`);
+  console.log(`46 PREDICTION server listening on ${HOST}:${PORT}`);
   console.log(`Supabase database: ${getSupabaseConfig() ? "configured" : "not yet configured"}`);
   console.log(`Admin code: ${ADMIN_CODE ? "configured" : "missing (required in production)"}`);
 });
